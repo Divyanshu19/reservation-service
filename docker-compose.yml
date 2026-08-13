@@ -1,0 +1,128 @@
+version: "3.9"
+
+# ============================================================
+# One-command startup: docker-compose up --build
+#
+# Services:
+#   mysql       – MySQL 8 with the dropstore database
+#   redis       – Redis 7 for availability cache + idempotency
+#   rabbitmq    – RabbitMQ 3 (with management UI on :15672)
+#   app         – The reservation-service Spring Boot application
+#
+# All connection details are passed via environment variables —
+# no hard-coded credentials in source code.
+# ============================================================
+
+services:
+
+  # ── MySQL ──────────────────────────────────────────────── #
+  mysql:
+    image: mysql:8.0
+    container_name: dropstore-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootsecret}
+      MYSQL_DATABASE: ${DB_NAME:-dropstore}
+      MYSQL_USER: ${DB_USER:-dropstore}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-dropstore}
+    ports:
+      - "${DB_PORT_HOST:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost",
+             "-u", "${DB_USER:-dropstore}", "-p${DB_PASSWORD:-dropstore}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── Redis ──────────────────────────────────────────────── #
+  redis:
+    image: redis:7-alpine
+    container_name: dropstore-redis
+    restart: unless-stopped
+    command: redis-server --save 60 1 --loglevel warning
+    ports:
+      - "${REDIS_PORT_HOST:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── RabbitMQ ───────────────────────────────────────────── #
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: dropstore-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+      RABBITMQ_DEFAULT_VHOST: ${RABBITMQ_VHOST:-/}
+    ports:
+      - "${RABBITMQ_PORT_HOST:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"   # Management UI
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ── Application ────────────────────────────────────────── #
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dropstore-app
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    ports:
+      - "${SERVER_PORT:-8080}:8080"
+    environment:
+      # Database
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-dropstore}
+      DB_USER: ${DB_USER:-dropstore}
+      DB_PASSWORD: ${DB_PASSWORD:-dropstore}
+      # Redis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      # RabbitMQ
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-guest}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/}
+      # App tuning
+      HOLD_TTL_MINUTES: ${HOLD_TTL_MINUTES:-15}
+      EXPIRY_SWEEP_SECONDS: ${EXPIRY_SWEEP_SECONDS:-30}
+      MAX_UNITS_PER_HOLD: ${MAX_UNITS_PER_HOLD:-10}
+      DROP_CACHE_TTL_SECONDS: ${DROP_CACHE_TTL_SECONDS:-60}
+      JAVA_OPTS: >-
+        -XX:+UseContainerSupport
+        -XX:MaxRAMPercentage=75.0
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  mysql_data:
+  redis_data:
+  rabbitmq_data:
